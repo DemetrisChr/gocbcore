@@ -1,6 +1,7 @@
 package gocbcore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -154,10 +155,27 @@ func wrapN1QLError(req *httpRequest, statement string, err error, errBody string
 }
 
 type jsonN1QLError struct {
-	Code   uint32                 `json:"code"`
-	Msg    string                 `json:"msg"`
-	Reason map[string]interface{} `json:"reason"`
-	Retry  bool                   `json:"retry"`
+	Code   uint32          `json:"code"`
+	Msg    string          `json:"msg"`
+	Reason json.RawMessage `json:"reason"`
+	Retry  bool            `json:"retry"`
+}
+
+// parseN1QLErrorReason splits a raw reason into the object form and, for any other non-null JSON value, the raw form.
+func parseN1QLErrorReason(raw json.RawMessage) (map[string]interface{}, json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+
+	if trimmed[0] == '{' {
+		var reason map[string]interface{}
+		if err := json.Unmarshal(trimmed, &reason); err == nil {
+			return reason, nil
+		}
+	}
+
+	return nil, trimmed
 }
 
 type jsonN1QLErrorResponse struct {
@@ -187,6 +205,17 @@ func extractN1QL12009Error(err N1QLErrorDesc) error {
 	}
 	return errDMLFailure
 
+}
+
+// n1qlErrorReasonCode returns the code of the query error nested in the reason of the given error, or 0 if the reason
+// is not a query error.
+func n1qlErrorReasonCode(desc N1QLErrorDesc) uint32 {
+	code, ok := desc.Reason["code"].(float64)
+	if !ok {
+		return 0
+	}
+
+	return uint32(code)
 }
 
 func parseN1QLErrorResp(req *httpRequest, statement string, resp *HTTPResponse) *N1QLError {
@@ -219,11 +248,13 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 	parseErr = json.Unmarshal(rawRespParse.Errors, &respParse)
 	if parseErr == nil {
 		for _, jsonErr := range respParse {
+			reason, reasonRaw := parseN1QLErrorReason(jsonErr.Reason)
 			errorDescs = append(errorDescs, N1QLErrorDesc{
-				Code:    jsonErr.Code,
-				Message: jsonErr.Msg,
-				Reason:  jsonErr.Reason,
-				Retry:   jsonErr.Retry,
+				Code:      jsonErr.Code,
+				Message:   jsonErr.Msg,
+				Reason:    reason,
+				ReasonRaw: reasonRaw,
+				Retry:     jsonErr.Retry,
 			})
 		}
 	}
@@ -334,6 +365,31 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 			}
 		case 14:
 			err = errIndexFailure
+		case 19:
+			// Natural language (conversational query) errors, see RFC-0086.
+			switch errCode {
+			case 19220, 19221, 19240:
+				// Too many natural language requests waiting, waited too long for admission, or no live chat slots.
+				err = errRateLimitedFailure
+			case 19222:
+				// Natural language processing is disabled.
+				err = errFeatureNotAvailable
+			case 19226, 19228, 19246, 19257:
+				// Model name without provider, unsupported provider, invalid chat inactivity timeout, or missing
+				// provider or name.
+				err = errInvalidArgument
+			case 19236:
+				// The node has no live chat with the given chat id.
+				err = errConversationalChatCurrentlyUnavailable
+			case 19241:
+				// The chat ownership check failed.
+				err = errAuthenticationFailure
+			case 19243:
+				// The chat could not be resumed, only typed when the reason is that there are no live chat slots.
+				if n1qlErrorReasonCode(firstErr) == 19240 {
+					err = errRateLimitedFailure
+				}
+			}
 		}
 	}
 	var rawErrors string

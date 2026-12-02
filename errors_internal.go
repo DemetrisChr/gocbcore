@@ -258,21 +258,35 @@ type N1QLErrorDesc struct {
 	Code    uint32
 	Message string
 	Retry   bool
-	Reason  map[string]interface{}
+
+	// Reason is populated when the reason returned by the server is a JSON object.
+	Reason map[string]interface{}
+
+	// ReasonRaw is populated with the raw JSON value when the reason returned by the server is not a JSON object,
+	// for example a string.
+	// Uncommitted: This API may change in the future.
+	ReasonRaw json.RawMessage
 }
 
 // MarshalJSON implements the Marshaler interface.
 func (e N1QLErrorDesc) MarshalJSON() ([]byte, error) {
+	var reason interface{}
+	if len(e.Reason) > 0 {
+		reason = e.Reason
+	} else if len(e.ReasonRaw) > 0 {
+		reason = e.ReasonRaw
+	}
+
 	return json.Marshal(struct {
-		Code    uint32                 `json:"code"`
-		Message string                 `json:"message"`
-		Retry   bool                   `json:"retry,omitempty"`
-		Reason  map[string]interface{} `json:"reason,omitempty"`
+		Code    uint32      `json:"code"`
+		Message string      `json:"message"`
+		Retry   bool        `json:"retry,omitempty"`
+		Reason  interface{} `json:"reason,omitempty"`
 	}{
 		Code:    e.Code,
 		Message: e.Message,
 		Retry:   e.Retry,
-		Reason:  e.Reason,
+		Reason:  reason,
 	})
 }
 
@@ -832,6 +846,8 @@ var (
 	errRangeScanVbUUIDNotEqual = ncError{ErrRangeScanVbUUIDNotEqual}
 
 	errReplicaCurrentlyUnavailable = ncError{ErrReplicaCurrentlyUnavailable}
+
+	errConversationalChatCurrentlyUnavailable = ncError{ErrConversationalChatCurrentlyUnavailable}
 
 	errConnectionIDInvalid = ncError{ErrConnectionIDInvalid}
 
